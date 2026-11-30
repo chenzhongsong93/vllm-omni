@@ -48,7 +48,9 @@ def _optimized_feed_forward(self: nn.Module, hidden_states: torch.Tensor) -> tor
         return type(self).forward(self, hidden_states)
 
     hidden_states = self.w1(hidden_states)
-    if hidden_states.is_cuda and hidden_states.dtype == torch.float16:
+    # SiluAndMul dispatches to npu_swiglu on Ascend; the math is the same
+    # silu(gate) * up. Enable the fused FF on NPU as well as CUDA.
+    if hidden_states.device.type in ("cuda", "npu") and hidden_states.dtype == torch.float16:
         hidden_states = self._omni_silu_and_mul(hidden_states)
     else:
         gate, hidden_states = hidden_states.chunk(2, dim=-1)
