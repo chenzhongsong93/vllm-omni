@@ -11,7 +11,15 @@ from torch import Tensor
 
 from vllm_omni.platforms import current_omni_platform
 
-__all__ = ["all_to_all_4D", "all_to_all_5D", "SeqAllToAll4D", "SeqAllToAll5D", "RingComm"]
+__all__ = [
+    "all_to_all_4D",
+    "all_to_all_5D",
+    "all_to_all_qkv_4D",
+    "SeqAllToAll4D",
+    "SeqAllToAll5D",
+    "SeqAllToAllQKV4D",
+    "RingComm",
+]
 
 
 def all_to_all_4D(
@@ -274,6 +282,77 @@ class SeqAllToAll5D(torch.autograd.Function):
         ctx.use_sync = use_sync
 
         return all_to_all_5D(input, scatter_idx, gather_idx, group=group, use_sync=use_sync)
+
+
+def all_to_all_qkv_4D(
+    query: torch.Tensor,
+    key: torch.Tensor,
+    value: torch.Tensor,
+    group=None,
+    use_sync: bool = False,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Exchange q/k/v in one collective while keeping each output contiguous.
+
+    Ulysses forward: (bs, seq/P, hc, hs) x 3 -> (bs, seq, hc/P, hs) x 3.
+    The three tensors are written into one (P, 3, bs, seq/P, hc/P, hs)
+    buffer, so the stack and the pre-permutation share one copy per tensor.
+    After the collective, one permutation produces a contiguous
+    (3, bs, seq, hc/P, hs) tensor; its three leading slices are contiguous,
+    preserving the layout contract of the three-all_to_all_4D path while
+    issuing one collective and one post-permutation.
+
+    This is the q/k/v-specific counterpart of all_to_all_5D. The latter
+    returns (bs, seq, 3, hc/P, hs) with the q/k/v planes interleaved, which
+    is fine for callers that immediately consume them but breaks downstream
+    ``view`` calls because the plane slices are non-contiguous.
+    """
+    if query.dim() != 4 or key.shape != query.shape or value.shape != query.shape:
+        raise ValueError(
+            "all_to_all_qkv_4D requires three equal 4D tensors, got "
+            f"{tuple(query.shape)}, {tuple(key.shape)}, {tuple(value.shape)}"
+        )
+
+    seq_world_size = dist.get_world_size(group)
+    bs, shard_seqlen, hc, hs = query.shape
+    if hc % seq_world_size != 0:
+        raise ValueError(f"head count {hc} is not divisible by all-to-all world size {seq_world_size}")
+    if seq_world_size == 1:
+        return query.contiguous(), key.contiguous(), value.contiguous()
+
+    seqlen = shard_seqlen * seq_world_size
+    shard_hc = hc // seq_world_size
+    packed = torch.empty(
+        (seq_world_size, 3, bs, shard_seqlen, shard_hc, hs),
+        dtype=query.dtype,
+        device=query.device,
+    )
+    for plane, tensor in enumerate((query, key, value)):
+        # (bs, seq/P, hc, hs) -> (P, bs, seq/P, hc/P, hs)
+        packed[:, plane].copy_(
+            tensor.reshape(bs, shard_seqlen, seq_world_size, shard_hc, hs).permute(2, 0, 1, 3, 4)
+        )
+
+    received = torch.empty_like(packed)
+    dist.all_to_all_single(received, packed, group=group)
+    if use_sync:
+        current_omni_platform.synchronize()
+
+    # (P, 3, bs, seq/P, hc/P, hs) -> (3, bs, seq, hc/P, hs)
+    received = received.permute(1, 2, 0, 3, 4, 5).reshape(3, bs, seqlen, shard_hc, hs).contiguous()
+    return received.unbind(0)
+
+
+class SeqAllToAllQKV4D(torch.autograd.Function):
+    @staticmethod
+    def forward(
+        ctx: Any,
+        group: dist.ProcessGroup,
+        query: Tensor,
+        key: Tensor,
+        value: Tensor,
+        use_sync: bool = False,
+    ) -> tuple[Tensor, Tensor, Tensor]:
+        return all_to_all_qkv_4D(query, key, value, group=group, use_sync=use_sync)
 
 
 class RingComm:

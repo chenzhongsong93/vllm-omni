@@ -480,8 +480,8 @@ def _run_fused_qkv_matches_three_4d(
     device_kind: DeviceKind,
     master_port: int,
 ) -> None:
-    """LingBot's fused (B, S/N, 3, H, D) exchange must equal three per-tensor 4D exchanges."""
-    from vllm_omni.diffusion.distributed.comm import all_to_all_5D
+    """Fused q/k/v exchanges must equal three per-tensor 4D exchanges."""
+    from vllm_omni.diffusion.distributed.comm import all_to_all_5D, all_to_all_qkv_4D
 
     device = _worker_device(local_rank, device_kind)
     if device_kind == "cuda":
@@ -501,6 +501,13 @@ def _run_fused_qkv_matches_three_4d(
         assert fused.shape == (batch, seq_per_rank * world_size, 3, heads // world_size, head_size)
         for which, expected in enumerate(separate):
             assert torch.equal(fused.unbind(2)[which], expected), f"q/k/v index {which} differs on rank {local_rank}"
+
+        # The q/k/v-specific helper must produce the same values with
+        # contiguous outputs (the generic 5D helper's plane slices are strided).
+        fused_q, fused_k, fused_v = all_to_all_qkv_4D(*tensors, group=sp_group)
+        for which, got in enumerate((fused_q, fused_k, fused_v)):
+            assert got.is_contiguous(), f"q/k/v index {which} is not contiguous on rank {local_rank}"
+            assert torch.equal(got, separate[which]), f"q/k/v index {which} differs on rank {local_rank}"
     finally:
         destroy_distributed_env()
 
