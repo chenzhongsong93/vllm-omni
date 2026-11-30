@@ -571,6 +571,11 @@ class UlyssesParallelAttention:
                     and query.shape == key.shape == value.shape
                 )
                 if fuse_qkv:
+                    logger.info_once(
+                        "Ulysses fused q/k/v all-to-all active (world_size=%d, shape=%s)",
+                        ulysses_world_size,
+                        tuple(query.shape),
+                    )
                     query, key, value = SeqAllToAllQKV4D.apply(
                         self._ulysses_pg, query, key, value, self._use_sync
                     )
