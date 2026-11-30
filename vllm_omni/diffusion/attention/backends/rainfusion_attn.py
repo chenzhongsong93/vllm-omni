@@ -664,9 +664,11 @@ class RainFusionAttentionImpl(AttentionImpl):
         # Ulysses has already gathered the full sequence onto this rank and split
         # the heads, so read the head count off the tensor rather than num_heads.
         common_kwargs: dict[str, object] = {
-            # rf_v2 ignores precision on non-A5 devices. Route all quantized
-            # layouts through rf_v3 and let MindIE validate their block geometry.
-            "sparse_type": "rf_v3" if precision != "bf16" else "rf_v2",
+            # 8opt patch 02 (09-fav3): route every layout through rf_v3,
+            # including bf16, and let MindIE validate the block geometry.
+            # rf_v2 is the old bf16 path; rf_v3 is the sparse FA v3.0 kernel
+            # shipped with MindIE-SD 3.2.0.
+            "sparse_type": "rf_v3",
             "scale": self.softmax_scale,
             "head_num": query.shape[-2],
             "input_layout": _INPUT_LAYOUT,
@@ -675,6 +677,7 @@ class RainFusionAttentionImpl(AttentionImpl):
             "sparsity": self.rainfusion.sparsity,
             "precision": precision,
         }
+        logger.info_once("RainFusion sparse_type=%s (8opt rf_v3 route).", common_kwargs["sparse_type"])
         if plan.video_spans is not None:
             out = sparse_attention(
                 q,
