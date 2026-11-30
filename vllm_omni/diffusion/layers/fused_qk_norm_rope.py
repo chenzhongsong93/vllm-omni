@@ -584,7 +584,7 @@ def _npu_apply_rope_table(
     import torch_npu
 
     half = rotary_dim // 2
-    x_rot, x_pass = x[..., :rotary_dim], x[..., rotary_dim:]
+    x_rot = x[..., :rotary_dim]
     cos = rope_table[..., :half]
     sin = rope_table[..., half:]
 
@@ -606,7 +606,11 @@ def _npu_apply_rope_table(
         sin = sin.unsqueeze(0).unsqueeze(2).repeat(1, 1, 1, 2)
         x_rot = torch_npu.npu_rotary_mul(x_rot.unsqueeze(0), cos, sin).squeeze(0)
 
-    return torch.cat((x_rot, x_pass), dim=-1)
+    # Write the rotated columns back into the input; the pass-through columns
+    # are already in place. This removes the full-width torch.cat allocation
+    # (and its copy of the pass-through part) on every DiT layer.
+    x[..., :rotary_dim].copy_(x_rot)
+    return x
 
 
 def _npu_qk_norm_rope(
