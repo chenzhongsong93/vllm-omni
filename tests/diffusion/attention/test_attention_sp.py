@@ -256,6 +256,73 @@ def test_allgather_kv_slices_full_dense_mask_to_local_query_rows():
     assert torch.equal(metadata_local.attn_mask, expected_rows)
 
 
+@pytest.mark.cpu
+def test_strict_ulysses_fuses_equal_qkv_exchange(monkeypatch):
+    """Strict Ulysses must use one 5D exchange for equal q/k/v, not three 4D.
+
+    This pins the dispatch that turns q/k/v into one collective: the fused
+    path is only taken for the strict (scatter=2, gather=1) layout with equal
+    shapes. GQA layouts and the optional VSA gate keep the 4D path.
+    """
+    from vllm_omni.diffusion.attention.parallel import ulysses as ulysses_mod
+
+    calls = {"5d": 0, "4d": 0}
+
+    def fake_5d(group, input, scatter_idx=3, gather_idx=1, use_sync=False):
+        calls["5d"] += 1
+        assert (scatter_idx, gather_idx) == (3, 1)
+        return input
+
+    def fake_4d(group, input, scatter_idx, gather_idx, use_sync=False):
+        calls["4d"] += 1
+        return input
+
+    monkeypatch.setattr(ulysses_mod.SeqAllToAll5D, "apply", fake_5d)
+    monkeypatch.setattr(ulysses_mod.SeqAllToAll4D, "apply", fake_4d)
+    sp_group = SimpleNamespace(
+        ulysses_group=object(),
+        ulysses_world_size=1,
+        ulysses_rank=0,
+        ring_world_size=1,
+    )
+    strategy = UlyssesParallelAttention(
+        sp_group,
+        scatter_idx=2,
+        gather_idx=1,
+        use_sync=False,
+    )
+    query = torch.arange(1 * 2 * 4 * 2, dtype=torch.float32).reshape(1, 2, 4, 2)
+    key = query + 100
+    value = query + 200
+
+    q_out, k_out, v_out, _, _ = strategy.pre_attention(query, key, value, None)
+
+    assert calls == {"5d": 1, "4d": 0}
+    assert torch.equal(q_out, query)
+    assert torch.equal(k_out, key)
+    assert torch.equal(v_out, value)
+
+    # Unequal q/k/v (GQA) cannot be stacked: keep the per-tensor path.
+    calls.update({"5d": 0, "4d": 0})
+    q_gqa = torch.arange(1 * 2 * 8 * 2, dtype=torch.float32).reshape(1, 2, 8, 2)
+    k_gqa = torch.arange(1 * 2 * 4 * 2, dtype=torch.float32).reshape(1, 2, 4, 2)
+    v_gqa = k_gqa + 100
+    q_out, k_out, v_out, _, _ = strategy.pre_attention(q_gqa, k_gqa, v_gqa, None)
+
+    assert calls == {"5d": 0, "4d": 3}
+    assert torch.equal(q_out, q_gqa)
+    assert torch.equal(k_out, k_gqa)
+    assert torch.equal(v_out, v_gqa)
+
+    # The VSA gate mirrors the query layout but stays a separate 4D exchange.
+    calls.update({"5d": 0, "4d": 0})
+    gate = query + 300
+    metadata = AttentionMetadata(extra={"gate_compress": gate})
+    _, _, _, _, _ = strategy.pre_attention(query, key, value, metadata)
+
+    assert calls == {"5d": 1, "4d": 1}
+
+
 def _packed_metadata(cu: list[int], max_len: int, valid_kv_length: int | None = None, **kwargs):
     extra = {
         "cu_seqlens_q": torch.tensor(cu, dtype=torch.int32),

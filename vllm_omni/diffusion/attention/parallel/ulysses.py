@@ -12,7 +12,7 @@ from vllm.logger import init_logger
 
 from vllm_omni.diffusion.attention.backends.abstract import AttentionMetadata
 from vllm_omni.diffusion.attention.parallel.base import ParallelAttentionContext
-from vllm_omni.diffusion.distributed.comm import SeqAllToAll4D
+from vllm_omni.diffusion.distributed.comm import SeqAllToAll4D, SeqAllToAll5D
 from vllm_omni.diffusion.distributed.group_coordinator import SequenceParallelGroupCoordinator
 from vllm_omni.diffusion.forward_context import (
     get_forward_context,
@@ -555,17 +555,43 @@ class UlyssesParallelAttention:
                 if gate_compress is not None:
                     gate_compress = ulysses_qkv_fwd(gate_compress, group_name, ulysses_world_size)
             else:
-                query = SeqAllToAll4D.apply(
-                    self._ulysses_pg, query, self._scatter_idx, self._gather_idx, self._use_sync
+                # Fuse the q/k/v sequence<->head exchange into one collective.
+                # all_to_all_5D stacks the three tensors on a new dim and is a
+                # pure permutation of three all_to_all_4D calls (pinned by
+                # test_fused_qkv_all_to_all_matches_three_4d_exchanges_cpu), so
+                # the result is bit-identical while halving the collective count
+                # per layer (q/k/v + output instead of q + k + v + output) and
+                # replacing three pre/post transpose pairs with one. Only the
+                # equal-shape case is fused; GQA layouts keep the per-tensor
+                # path below, and the optional VSA gate stays a separate 4D
+                # exchange because all_to_all_5D is hard-coded to three planes.
+                fuse_qkv = (
+                    self._scatter_idx == 2
+                    and self._gather_idx == 1
+                    and query.shape == key.shape == value.shape
                 )
-                key = SeqAllToAll4D.apply(self._ulysses_pg, key, self._scatter_idx, self._gather_idx, self._use_sync)
-                value = SeqAllToAll4D.apply(
-                    self._ulysses_pg, value, self._scatter_idx, self._gather_idx, self._use_sync
-                )
-                if gate_compress is not None:
-                    gate_compress = SeqAllToAll4D.apply(
-                        self._ulysses_pg, gate_compress, self._scatter_idx, self._gather_idx, self._use_sync
+                if fuse_qkv:
+                    qkv = torch.stack((query, key, value), dim=2)
+                    qkv = SeqAllToAll5D.apply(self._ulysses_pg, qkv, 3, 1, self._use_sync)
+                    query, key, value = qkv.unbind(2)
+                    if gate_compress is not None:
+                        gate_compress = SeqAllToAll4D.apply(
+                            self._ulysses_pg, gate_compress, self._scatter_idx, self._gather_idx, self._use_sync
+                        )
+                else:
+                    query = SeqAllToAll4D.apply(
+                        self._ulysses_pg, query, self._scatter_idx, self._gather_idx, self._use_sync
                     )
+                    key = SeqAllToAll4D.apply(
+                        self._ulysses_pg, key, self._scatter_idx, self._gather_idx, self._use_sync
+                    )
+                    value = SeqAllToAll4D.apply(
+                        self._ulysses_pg, value, self._scatter_idx, self._gather_idx, self._use_sync
+                    )
+                    if gate_compress is not None:
+                        gate_compress = SeqAllToAll4D.apply(
+                            self._ulysses_pg, gate_compress, self._scatter_idx, self._gather_idx, self._use_sync
+                        )
             seq_lens = []
             local_seq_len = 0
             orig_head_cnt = 0
