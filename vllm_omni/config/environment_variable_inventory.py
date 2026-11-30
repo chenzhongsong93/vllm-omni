@@ -227,6 +227,8 @@ _MODEL_PROMOTE = (
     "VLLM_OMNI_WAN_VAE_ENCODE_MARGIN",
     "VLLM_OMNI_WAN_VAE_ENCODE_SPLIT",
     "YUE2_VAE",  # VAE checkpoint selection belongs in typed model configuration.
+    # MiniMax-H3 audio VAE: kill switch for the default-on phase-decomposed conv1d.
+    "VLLM_OMNI_MINIMAX_H3_DISABLED_AUDIO_TCONV_CONV1D",
 )
 
 _MODEL_REQUEST_SCOPE = (
