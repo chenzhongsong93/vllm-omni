@@ -415,6 +415,7 @@ class MiniMaxH3VideoVAE(nn.Module, DistributedVaeMixin):
         self.use_slicing = False
         self.parallel_size = 1
         self.device_module = torch.get_device_module()
+        self._keep_resident = False
         self._tile_gather_workspace: torch.Tensor | None = None
         self._tile_gather_stats = {"hits": 0, "allocs": 0, "workspace_bytes": 0}
         self._checkpoint_tile_gather = None
@@ -489,6 +490,8 @@ class MiniMaxH3VideoVAE(nn.Module, DistributedVaeMixin):
             cache.release_if_needed()
 
     def load_to_device(self) -> None:
+        if self._keep_resident:
+            return
         if self._encoder_stager is not None:
             self._encoder_stager.load()
             self._decoder_stager.load()
@@ -496,6 +499,7 @@ class MiniMaxH3VideoVAE(nn.Module, DistributedVaeMixin):
             self._stager.load()
         else:
             self.remote.to(self._device_target)
+        self._keep_resident = True
 
     def set_omni_component_cache(self, cache: BoundedAllocatorCache | None) -> None:
         self._omni_component_cache = cache
@@ -504,6 +508,8 @@ class MiniMaxH3VideoVAE(nn.Module, DistributedVaeMixin):
                 stager.set_cache_retention(cache)
 
     def offload_to_cpu(self) -> None:
+        if self._keep_resident:
+            return
         if self._encoder_stager is not None:
             self._encoder_stager.offload()
             self._decoder_stager.offload()
@@ -1207,12 +1213,16 @@ class MiniMaxH3AudioVAE(nn.Module):
             )
         self.model = self.remote.model
         self.sample_rate = int(self.config_dict["sample_rate"])
+        self._keep_resident = False
 
     def load_to_device(self) -> None:
+        if self._keep_resident:
+            return
         if self._stager is not None:
             self._stager.load()
         else:
             self.remote.to(self._device_target)
+        self._keep_resident = True
 
     def set_omni_component_cache(self, cache: BoundedAllocatorCache | None) -> None:
         self._omni_component_cache = cache
@@ -1220,6 +1230,8 @@ class MiniMaxH3AudioVAE(nn.Module):
             self._stager.set_cache_retention(cache)
 
     def offload_to_cpu(self) -> None:
+        if self._keep_resident:
+            return
         if self._stager is not None:
             self._stager.offload()
         else:
