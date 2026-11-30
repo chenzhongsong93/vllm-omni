@@ -998,6 +998,16 @@ class DiffusionWorker:
             raise ValueError("Cannot sleep while native KV connector memory is registered")
         allocator = _get_mem_allocator_instance()
 
+        #release vae
+        if self.model_runner is not None:
+            pipeline = self.model_runner.pipeline
+            if pipeline is not None:
+                for attr_name in ("video_vae", "audio_vae", "text_encoder"):
+                    vae = getattr(pipeline, attr_name, None)
+                    if vae is not None and getattr(vae, "_keep_resident", False):
+                        vae._keep_resident = False
+                        vae.offload_to_cpu()
+
         usage_before = allocator.get_current_usage()
 
         if level == 2 and self.model_runner is not None:

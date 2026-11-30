@@ -1194,6 +1194,7 @@ class MiniMaxH3Qwen3VLEncoder(nn.Module):
         )
         if not isinstance(quant_config, FastH3NVFP4Config):
             self.text_model.to(dtype=dtype)
+        self._keep_resident = False
         logger.info(
             "MiniMax H3 Qwen3-VL encoder: %d retained decoder layers, text_encoder_tp_size=%d, vision replicated",
             MINIMAX_H3_QWEN3VL_SELECTED_LM_LAYER,
@@ -1281,6 +1282,8 @@ class MiniMaxH3Qwen3VLEncoder(nn.Module):
         return loaded
 
     def load_to_device(self) -> None:
+        if self._keep_resident:
+            return
         if not self.is_loaded:
             return
         if getattr(self, "_omni_layerwise_enabled", False):
@@ -1296,12 +1299,16 @@ class MiniMaxH3Qwen3VLEncoder(nn.Module):
                 )
                 self._omni_non_block_stager = stager
             stager.load()
+            self._keep_resident = True
             return
         self.vision.to(self.device_target)
         self.text_model.to(self.device_target)
+        self._keep_resident = True
 
     def offload_to_cpu(self) -> None:
         if not self.is_loaded:
+            return
+        if self._keep_resident:
             return
         if getattr(self, "_omni_layerwise_enabled", False):
             for hook in self._omni_layerwise_hooks:
