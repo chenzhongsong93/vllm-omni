@@ -430,3 +430,25 @@ def test_mix_with_single_video_span_reaches_mindiesd(monkeypatch):
     impl._forward_sparse_npu(q, q, q, plan)
 
     assert calls == [("mix", spans, "rf_v3")]
+
+
+def test_bf16_reaches_rf_v3(monkeypatch):
+    """8opt patch 02: bf16 must also route to rf_v3, not the old rf_v2 path."""
+    calls = []
+
+    def sparse_attention(query, key, value, *, precision, video_spans, sparse_type, **kwargs):
+        calls.append((precision, sparse_type))
+        return query
+
+    mindiesd = types.ModuleType("mindiesd")
+    mindiesd.sparse_attention = sparse_attention
+    monkeypatch.setitem(sys.modules, "mindiesd", mindiesd)
+    monkeypatch.setattr(rainfusion_attn, "_mindiesd_supports_precision", lambda: True)
+    impl = make_impl(precision="bf16")
+    q = torch.zeros(1, 8, 4, 128, dtype=torch.bfloat16)
+    spans = [{"start": 0, "latent_shape": [2, 2, 2]}]
+    plan = RainFusionPlan(used_len=8, video_spans=spans)
+
+    impl._forward_sparse_npu(q, q, q, plan)
+
+    assert calls == [("bf16", "rf_v3")]
