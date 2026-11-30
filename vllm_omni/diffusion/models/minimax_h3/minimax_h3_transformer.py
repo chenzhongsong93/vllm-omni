@@ -866,6 +866,7 @@ class MiniMaxH3DiTModel(nn.Module):
             prefix="final_layer",
             adaln_cache=self.adaln_cache,
         )
+        self._step_cache: dict[str, Any] = {}
         self._mark_missing_params_required()
 
     def enable_vsa_gates(
@@ -1276,51 +1277,125 @@ class MiniMaxH3DiTModel(nn.Module):
 
         x = _required_kwarg(kwargs, "x")
         audio_x = _required_kwarg(kwargs, "audio_x")
-        img_position_ids = _required_kwarg(kwargs, "img_position_ids")
         unique_timesteps = _required_kwarg(kwargs, "unique_timesteps")
-        inverse_indices = _required_kwarg(kwargs, "inverse_indices").view(-1).to(torch.long)
-        update_mask = _required_kwarg(kwargs, "update_mask")
-        token_tags = _required_kwarg(kwargs, "token_tags").view(-1).to(torch.long)
-        skip_mask_out_condition = bool(kwargs.get("skip_mask_out_condition", False))
         text_selected = _required_kwarg(kwargs, "prompt_embeds")
 
-        img_pos = self._pos_ids(_required_kwarg(kwargs, "img_pos_info"), "img_pos_info")
-        audio_pos = self._pos_ids(_required_kwarg(kwargs, "audio_pos_info"), "audio_pos_info")
-        text_pos = self._pos_ids(
-            _required_kwarg(kwargs, "text_pos_info"),
-            "text_pos_info",
-        )
-        infer_out_pos = self._pos_ids(
-            _required_kwarg(kwargs, "img_pos_for_infer_output_info"),
-            "img_pos_for_infer_output_info",
+        if x.dim() != 3 or x.shape[0] != 1:
+            raise ValueError(f"x must be [1, S, C], got {list(x.shape)}")
+        seq_len = int(x.shape[1])
+        device = x.device
+
+        # ------------------------------------------------------------------
+        # Cache static tensors that don't change across denoise steps.
+        # The pipeline passes the same inverse_indices/token_tags/cu_seqlens
+        # etc. for every step of a single request.  Caching the device-
+        # resident versions and the derived combined_indices avoids ~7x
+        # redundant H2D transfers and element-wise kernels per request.
+        # ------------------------------------------------------------------
+        inv_indices_src = _required_kwarg(kwargs, "inverse_indices")
+        cache = self._step_cache
+        src_ptr = inv_indices_src.data_ptr()
+        cache_hit = (
+            cache.get("_src_ptr") == src_ptr
+            and cache.get("_seq_len") == seq_len
+            and cache.get("_device") == device
         )
 
-        psp = _required_kwarg(kwargs, "packed_seq_params")
-        cu_seqlens = self._psp_field(psp, "packed_seq_params", "cu_seqlens_q").to(torch.int32)
-        max_seqlen = int(self._psp_field(psp, "packed_seq_params", "max_seqlen_q"))
-        # How many requests share this packed sequence. Carried as a host int so
-        # attention never reads cu_seqlens scalars off the device; a producer
-        # that omits it is packing a single request.
-        num_requests = int(self._psp_optional(psp, "num_requests", 1))
-        vsa_prefix_segments = tuple(int(length) for length in self._psp_optional(psp, "vsa_prefix_segments", ()))
-        refiner_psp = _required_kwarg(kwargs, "refiner_packed_seq_params")
-        refiner_cu = self._psp_field(refiner_psp, "refiner_packed_seq_params", "cu_seqlens_q").to(torch.int32)
-        refiner_max = int(self._psp_field(refiner_psp, "refiner_packed_seq_params", "max_seqlen_q"))
-        video_layout = kwargs.get("video_token_layout")
+        if cache_hit:
+            inverse_indices = cache["inverse_indices"]
+            combined_indices = cache["combined_indices"]
+            cu_seqlens = cache["cu_seqlens"]
+            refiner_cu = cache["refiner_cu"]
+            img_pos = cache["img_pos"]
+            audio_pos = cache["audio_pos"]
+            text_pos = cache["text_pos"]
+            infer_out_pos = cache["infer_out_pos"]
+            update_mask_cached = cache.get("update_mask")
+            img_position_ids = cache["img_position_ids"]
+        else:
+            inverse_indices = inv_indices_src.view(-1).to(torch.long)
+            img_position_ids = _required_kwarg(kwargs, "img_position_ids")
+            update_mask = _required_kwarg(kwargs, "update_mask")
+            token_tags = _required_kwarg(kwargs, "token_tags").view(-1).to(torch.long)
+            skip_mask_out_condition = bool(kwargs.get("skip_mask_out_condition", False))
+
+            img_pos = self._pos_ids(_required_kwarg(kwargs, "img_pos_info"), "img_pos_info")
+            audio_pos = self._pos_ids(_required_kwarg(kwargs, "audio_pos_info"), "audio_pos_info")
+            text_pos = self._pos_ids(
+                _required_kwarg(kwargs, "text_pos_info"),
+                "text_pos_info",
+            )
+            infer_out_pos = self._pos_ids(
+                _required_kwarg(kwargs, "img_pos_for_infer_output_info"),
+                "img_pos_for_infer_output_info",
+            )
+
+            psp = _required_kwarg(kwargs, "packed_seq_params")
+            cu_seqlens = self._psp_field(psp, "packed_seq_params", "cu_seqlens_q").to(torch.int32)
+            # How many requests share this packed sequence. Carried as a host int so
+            # attention never reads cu_seqlens scalars off the device; a producer
+            # that omits it is packing a single request.
+            num_requests = int(self._psp_optional(psp, "num_requests", 1))
+            vsa_prefix_segments = tuple(int(length) for length in self._psp_optional(psp, "vsa_prefix_segments", ()))
+            refiner_psp = _required_kwarg(kwargs, "refiner_packed_seq_params")
+            refiner_cu = self._psp_field(refiner_psp, "refiner_packed_seq_params", "cu_seqlens_q").to(torch.int32)
+            video_layout = kwargs.get("video_token_layout")
+
+            if token_tags.shape[0] != seq_len:
+                raise ValueError(f"token_tags must cover the full packed sequence ({seq_len}), got {token_tags.shape[0]}.")
+            if inverse_indices.shape[0] != seq_len:
+                raise ValueError(f"inverse_indices must be [{seq_len}], got {list(inverse_indices.shape)}")
+
+            # Pre-compute and cache device-resident static tensors.
+            cache["_src_ptr"] = src_ptr
+            cache["_seq_len"] = seq_len
+            cache["_device"] = device
+            cache["inverse_indices"] = inverse_indices.to(device)
+            cache["combined_indices"] = (
+                inverse_indices * MINIMAX_H3_ADALN_MODALITY_NUM + token_tags.clamp(min=0)
+            ).to(device)
+            cache["cu_seqlens"] = cu_seqlens.to(device)
+            cache["refiner_cu"] = refiner_cu.to(device)
+            cache["img_pos"] = img_pos.to(device)
+            cache["audio_pos"] = audio_pos.to(device)
+            cache["text_pos"] = text_pos.to(device)
+            cache["infer_out_pos"] = infer_out_pos.to(device)
+            cache["img_position_ids"] = img_position_ids
+            cache["video_layout"] = video_layout
+            cache["num_requests"] = num_requests
+            cache["vsa_prefix_segments"] = vsa_prefix_segments
+            if not skip_mask_out_condition:
+                cache["update_mask"] = update_mask.view(-1).to(device)
+
+            max_seqlen = int(self._psp_field(psp, "packed_seq_params", "max_seqlen_q"))
+            refiner_max = int(self._psp_field(refiner_psp, "refiner_packed_seq_params", "max_seqlen_q"))
+            cache["max_seqlen"] = max_seqlen
+            cache["refiner_max"] = refiner_max
+
+            # Populate local vars from cache for the code below.
+            inverse_indices = cache["inverse_indices"]
+            combined_indices = cache["combined_indices"]
+            cu_seqlens = cache["cu_seqlens"]
+            refiner_cu = cache["refiner_cu"]
+            img_pos = cache["img_pos"]
+            audio_pos = cache["audio_pos"]
+            text_pos = cache["text_pos"]
+            infer_out_pos = cache["infer_out_pos"]
+            update_mask_cached = cache.get("update_mask")
+
+        max_seqlen = cache["max_seqlen"]
+        refiner_max = cache["refiner_max"]
+        num_requests = cache["num_requests"]
+        video_layout = cache["video_layout"]
+        vsa_prefix_segments = cache["vsa_prefix_segments"]
+        skip_mask_out_condition = "update_mask" not in cache
+
         reference_kv_state = kwargs.get("reference_kv_state")
         vdn_window = None
         if self.vdn_config is not None:
             # Text rows lead the packed document.
             vdn_window = self._vdn_window(video_layout, text_len=int(text_pos.shape[0]), num_requests=num_requests)
 
-        if x.dim() != 3 or x.shape[0] != 1:
-            raise ValueError(f"x must be [1, S, C], got {list(x.shape)}")
-        seq_len = int(x.shape[1])
-        if token_tags.shape[0] != seq_len:
-            raise ValueError(f"token_tags must cover the full packed sequence ({seq_len}), got {token_tags.shape[0]}.")
-        if inverse_indices.shape[0] != seq_len:
-            raise ValueError(f"inverse_indices must be [{seq_len}], got {list(inverse_indices.shape)}")
-        device = x.device
         local_span = self._rope_local_span(seq_len)
         local_start, local_len = local_span
         compact_reference = False
@@ -1387,10 +1462,10 @@ class MiniMaxH3DiTModel(nn.Module):
             audio_x=audio_x,
             text_embeddings_selected=text_selected,
             unique_timesteps=unique_timesteps.view(-1).to(device),
-            img_pos=img_pos.to(device),
-            audio_pos=audio_pos.to(device),
-            text_pos=text_pos.to(device),
-            refiner_cu_seqlens=refiner_cu.to(device),
+            img_pos=img_pos,
+            audio_pos=audio_pos,
+            text_pos=text_pos,
+            refiner_cu_seqlens=refiner_cu,
             refiner_max_seqlen=refiner_max,
             num_requests=num_requests,
             seq_len=seq_len,
@@ -1399,11 +1474,7 @@ class MiniMaxH3DiTModel(nn.Module):
             global_positions=(compact_local_positions if compact_reference and local_len != seq_len else None),
         )
 
-        combined_indices = (inverse_indices * MINIMAX_H3_ADALN_MODALITY_NUM + token_tags.clamp(min=0)).to(device)
-        inverse_indices = inverse_indices.to(device)
-
         hidden = decoder_input
-        cu_seqlens = cu_seqlens.to(device)
         block_rope = rope_table
         block_combined = combined_indices
         block_packed_total = seq_len
@@ -1412,8 +1483,10 @@ class MiniMaxH3DiTModel(nn.Module):
         reference_mask: torch.Tensor | None = None
         if reference_kv_state is not None and not compact_reference:
             reference_mask = torch.zeros(seq_len, dtype=torch.bool, device=device)
-            condition_rows = ~update_mask.view(-1).to(device=device, dtype=torch.bool)
-            reference_mask.index_fill_(0, infer_out_pos.to(device)[condition_rows], True)
+            if update_mask_cached is None:
+                update_mask_cached = _required_kwarg(kwargs, "update_mask").view(-1).to(device)
+            condition_rows = ~update_mask_cached.view(-1).to(dtype=torch.bool)
+            reference_mask.index_fill_(0, infer_out_pos[condition_rows], True)
             reference_kv_state.set_global_reference_mask(reference_mask)
 
         if compact_reference:
@@ -1477,8 +1550,8 @@ class MiniMaxH3DiTModel(nn.Module):
             hints = self.controlnet(
                 hidden,
                 control_rows,
-                img_pos.to(device),
-                audio_pos.to(device),
+                img_pos,
+                audio_pos,
                 t_emb=t_emb,
                 combined_indices=block_combined,
                 rope_table=block_rope,
@@ -1565,13 +1638,14 @@ class MiniMaxH3DiTModel(nn.Module):
 
         # Select target and condition rows at inference-output positions, then
         # zero the condition rows.
-        video_logits = video_logits.index_select(0, infer_out_pos.to(device))
-        audio_logits = audio_logits.index_select(0, audio_pos.to(device))
+        video_logits = video_logits.index_select(0, infer_out_pos)
+        audio_logits = audio_logits.index_select(0, audio_pos)
         if not skip_mask_out_condition:
-            update_mask = update_mask.view(-1).to(device)
-            if update_mask.shape[0] != video_logits.shape[0]:
-                raise ValueError(f"update_mask length mismatch: {update_mask.shape[0]} != {video_logits.shape[0]}")
-            video_logits = video_logits * update_mask.unsqueeze(-1)
+            if update_mask_cached is None:
+                update_mask_cached = _required_kwarg(kwargs, "update_mask").view(-1).to(device)
+            if update_mask_cached.shape[0] != video_logits.shape[0]:
+                raise ValueError(f"update_mask length mismatch: {update_mask_cached.shape[0]} != {video_logits.shape[0]}")
+            video_logits = video_logits * update_mask_cached.unsqueeze(-1)
             # Audio has no condition rows in the supported tasks, so its
             # derived update mask is all ones. Honor an explicit mask when
             # provided.
